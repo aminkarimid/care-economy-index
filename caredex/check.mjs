@@ -12,6 +12,7 @@ import { readFileSync, writeFileSync, mkdirSync, appendFileSync, existsSync } fr
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as S from './sources.mjs';
+import * as M from './macro.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
@@ -48,6 +49,10 @@ const URLS = {
   kff: 'https://datawrapper.dwcdn.net/WNQfV/5/dataset.csv',
   kffRates: 'https://datawrapper.dwcdn.net/5M0i2/4/dataset.csv',
   census: 'https://www2.census.gov/programs-surveys/popest/datasets/2020-2025/state/asrh/sc-est2025-agesex-civ.csv',
+  // "The big picture" page (src/data/macroData.ts)
+  censusProj: 'https://www2.census.gov/programs-surveys/popproj/datasets/2023/2023-popproj/np2023_d1_mid.csv',
+  nheType: 'https://www.cms.gov/files/zip/national-health-expenditures-type-service-source-funds-cy-1960-2024.zip',
+  nheSummary: 'https://www.cms.gov/files/zip/nhe-summary-including-share-gdp-cy-1960-2024.zip',
   // Newer releases. A 200 here means the site could move to newer data.
   probes: {
     'OEWS May 2026 national file': 'https://www.bls.gov/oes/special-requests/oesm26nat.zip',
@@ -57,6 +62,8 @@ const URLS = {
     'KFF HCBS rates table 5M0i2 version 5': 'https://datawrapper.dwcdn.net/5M0i2/5/dataset.csv',
     'County Business Patterns 2024 state file': 'https://www2.census.gov/programs-surveys/cbp/datasets/2024/cbp24st.zip',
     'ACS 2026 1-year table-based summary file': 'https://www2.census.gov/programs-surveys/acs/summary_file/2026/table-based-SF/data/1YRData/acsdt1y2026-b18107.dat',
+    'CMS National Health Expenditures by type of service, 1960-2025': 'https://www.cms.gov/files/zip/national-health-expenditures-type-service-source-funds-cy-1960-2025.zip',
+    'CMS NHE summary including share of GDP, 1960-2025': 'https://www.cms.gov/files/zip/nhe-summary-including-share-gdp-cy-1960-2025.zip',
   },
 };
 
@@ -130,6 +137,7 @@ function readIndexCsv(path) {
 
 async function main() {
   mkdirSync(OUT, { recursive: true });
+  const releases = [];
 
   // A1: CMS National Health Expenditure Table 23
   compareCanon('A1 CMS home health spending (NHE Table 23)', 'a1_cms.json',
@@ -266,6 +274,35 @@ async function main() {
       S.cbpRows(await zipText(URLS.cbpUs), N6, ['naics', 'emp_nf', 'emp', 'est', 'n<5', 'n5_9', 'n10_19', 'n20_49', 'n50_99', 'n100_249', 'n250_499', 'n500_999', 'n1000']),
       siteStates))), `${URLS.epMatrix} ; ${URLS.acs('b24114')} ; ${URLS.cbpSt} ; ${URLS.cbpUs}`);
 
+
+  // "The big picture" page (src/data/macroData.ts): Census 2023 national projections, Census V2025 by state,
+  // CMS NHE type of service and summary (GDP), BLS CES and JOLTS. The census civilian file is the one read above.
+  const projCsv = await step('Census 2023 national projections', () => get(URLS.censusProj, 'text'));
+  if (projCsv) {
+    const P = await step('parse national projections', () => M.censusProjections(projCsv));
+    if (P) {
+      compareCanon('Big picture: population 2022-2060 (Census 2023 projections)', 'macro_proj_series.json', P.series, URLS.censusProj);
+      compareCanon('Big picture: age and sex pyramid 2025 and 2050 (Census 2023 projections)', 'macro_pyramid.json', P.pyramid, URLS.censusProj);
+    }
+  }
+  const civCsv = await step('Census civilian population (big picture)', () => get(URLS.census, 'text'));
+  if (civCsv) compareCanon('Big picture: state age and sex pyramids (Census V2025 civilian)', 'macro_state_pyramid.json',
+    await step('build state pyramids', () => M.censusStatePyramid(civCsv)), URLS.census);
+  const nheType = await step('CMS NHE type of service zip', () => get(URLS.nheType));
+  const nheSum = await step('CMS NHE summary zip', () => get(URLS.nheSummary));
+  if (nheType && nheSum) compareCanon('Big picture: spending and GDP 2000-2024 (CMS NHE)', 'macro_spending.json',
+    await step('build spending', () => M.cmsSpending(nheType, nheSum)), `${URLS.nheType} ; ${URLS.nheSummary}`);
+  const bls = await step('BLS API (CES and JOLTS)', () => M.blsSeries([...Object.keys(M.CES_IDS), ...Object.keys(M.JOLTS_IDS)], HEADERS));
+  if (bls) {
+    for (const [label, file] of [['Big picture: jobs (BLS CES)', 'macro_ces.json'], ['Big picture: quits rate (BLS JOLTS)', 'macro_jolts.json']]) {
+      const snap = JSON.parse(readExp(file));
+      const c = M.blsCompare(snap, bls);
+      if (c.diff.length) changes.push({ name: `${label}: revised months`, source: M.BLS_API, diff: c.diff.slice(0, 25) });
+      else ok.push(`${label} unchanged through ${c.lastSite}`);
+      if (c.newMonths) releases.push(`${label}: BLS has ${c.newMonths} newer final month(s), through ${c.lastSource}; the site ends at ${c.lastSite}`);
+    }
+  }
+
   // Live site: does the deployed bundle still carry the snapshot values?
   let siteMissing;
   await step('caredex.vercel.app bundle', async () => {
@@ -276,15 +313,14 @@ async function main() {
     // Pages loaded on demand live in separate chunks; read every /assets/*.js the entry bundle names.
     const chunks = [...new Set([...bundle.matchAll(/assets\/[\w.-]+\.js/g)].map(m => '/' + m[0]))].filter(c => c !== js[0]);
     for (const c of chunks) bundle += '\n' + await get(new URL(c, SITE).href, 'text');
-    const canon = Object.fromEntries(['a1_cms', 'a2_ep', 'a3_cooper', 'a4_oews', 'a4_cpi', 'a5_kff', 'site_trends', 'site_market'].map(n => [n, readExp(`${n}.json`)]));
+    const canon = Object.fromEntries(['a1_cms', 'a2_ep', 'a3_cooper', 'a4_oews', 'a4_cpi', 'a5_kff', 'site_trends', 'site_market', 'macro_proj_series', 'macro_pyramid', 'macro_state_pyramid', 'macro_spending', 'macro_ces', 'macro_jolts'].map(n => [n, readExp(`${n}.json`)]));
     siteMissing = S.siteChecks(bundle, { canon, states: siteStates, national: siteNational, indexRows: readIndexCsv(INDEX_CSV), pay: [...JSON.parse(readExp('site_pay.json')), ...readIndexComponents(INDEX_CSV), ...JSON.parse(readExp('site_need.json')), ...JSON.parse(readExp('site_qwi.json')).out, ...JSON.parse(readExp('site_qwi.json')).tr, ...JSON.parse(readExp('site_rates.json'))] });
     notes.push(`Site bundle checked: ${new URL(js[0], SITE).href}`);
   });
-  if (siteMissing && siteMissing.length === 0) ok.push('Live site carries every snapshot value (8 datasets, 51 states, national figures, 51 index rows, 51 pay rows, 51 index-component rows, 51 need rows, 51 turnover rows, 26 turnover-trend rows)');
+  if (siteMissing && siteMissing.length === 0) ok.push('Live site carries every snapshot value (14 datasets, 51 states, national figures, 51 index rows, 51 pay rows, 51 index-component rows, 51 need rows, 51 turnover rows, 26 turnover-trend rows)');
   if (siteMissing && siteMissing.length) changes.push({ name: 'Live site differs from the snapshots', source: SITE, diff: siteMissing.map(m => `not found in bundle: ${m}`) });
 
   // Newer releases
-  const releases = [];
   for (const [label, url] of Object.entries(URLS.probes)) {
     const st = await probe(url);
     if (st === 200) releases.push(`${label} is available: ${url}`);
